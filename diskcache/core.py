@@ -441,6 +441,8 @@ class Cache:
         self._timeout = 0  # Manually handle retries during initialization.
         self._local = threading.local()
         self._txn_id = None
+        self._txn_commit_files = None
+        self._txn_rollback_files = None
 
         if not op.isdir(directory):
             try:
@@ -708,7 +710,6 @@ class Cache:
     @cl.contextmanager
     def _transact(self, retry=False, filename=None):
         sql = self._sql
-        filenames = []
         _disk_remove = self._disk.remove
         tid = threading.get_ident()
         txn_id = self._txn_id
@@ -721,6 +722,8 @@ class Cache:
                     sql('BEGIN IMMEDIATE')
                     begin = True
                     self._txn_id = tid
+                    self._txn_commit_files = []
+                    self._txn_rollback_files = []
                     break
                 except sqlite3.OperationalError:
                     if retry:
@@ -729,22 +732,33 @@ class Cache:
                         _disk_remove(filename)
                     raise Timeout from None
 
+        if filename is not None:
+            self._txn_rollback_files.append(filename)
+
         try:
-            yield sql, filenames.append
+            yield sql, self._txn_commit_files.append
         except BaseException:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
+                rollback_files = self._txn_rollback_files
+                self._txn_commit_files = None
+                self._txn_rollback_files = None
                 sql('ROLLBACK')
+                for name in rollback_files:
+                    _disk_remove(name)
             raise
         else:
             if begin:
                 assert self._txn_id == tid
                 self._txn_id = None
+                commit_files = self._txn_commit_files
+                self._txn_commit_files = None
+                self._txn_rollback_files = None
                 sql('COMMIT')
-            for name in filenames:
-                if name is not None:
-                    _disk_remove(name)
+                for name in commit_files:
+                    if name is not None:
+                        _disk_remove(name)
 
     def set(self, key, value, expire=None, read=False, tag=None, retry=False):
         """Set `key` and `value` item in cache.
